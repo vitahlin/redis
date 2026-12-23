@@ -2592,7 +2592,7 @@ typedef struct {
     int encoding;
     double weight;
     size_t oldsize;
-    int noscore; /* Skip B+ tree score decoding when reading this input. */
+    int noscore; /* Skip score decoding when reading this input. */
 
     union {
         /* Set iterators. */
@@ -2830,7 +2830,7 @@ int zuiNext(zsetopsrc *op, zsetopval *val) {
             unsigned int len = 0;
             val->estr = lpGetValue(it->zl.eptr,&len,&val->ell);
             val->elen = len;
-            val->score = zzlGetScore(it->zl.sptr);
+            if (!op->noscore) val->score = zzlGetScore(it->zl.sptr);
 
             /* Move to next element (going backwards, see zuiInitIterator). */
             zzlPrev(it->zl.zl,&it->zl.eptr,&it->zl.sptr);
@@ -3138,7 +3138,6 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zsetArray *res, size_t 
     memset(&zval, 0, sizeof(zval));
     zuiInitIterator(&src[0]);
     while (zuiNext(&src[0],&zval)) {
-        double value;
         int exists = 0;
 
         for (j = 1; j < setnum; j++) {
@@ -3148,7 +3147,7 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zsetArray *res, size_t 
              * check for a duplicate set in the zsetChooseDiffAlgorithm
              * function, but we're leaving it for future-proofing. */
             if (src[j].subject == src[0].subject ||
-                zuiFind(&src[j],&zval,&value,0)) {
+                zuiFind(&src[j],&zval,NULL,0)) {
                 exists = 1;
                 break;
             }
@@ -3193,6 +3192,7 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zsetArray *res,
             paused = 1;
         }
 
+        src[j].noscore = (j > 0);
         memset(&zval, 0, sizeof(zval));
         zuiInitIterator(&src[j]);
         while (zuiNext(&src[j],&zval)) {
@@ -3451,6 +3451,15 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     }
 
     if (op == SET_OP_INTER) {
+        int noscore = cardinality_only || aggregate == REDIS_AGGR_COUNT;
+        double count_score = 0;
+        if (!cardinality_only && aggregate == REDIS_AGGR_COUNT) {
+            count_score = src[0].weight;
+            if (isnan(count_score)) count_score = 0;
+            for (j = 1; j < setnum; j++)
+                zunionInterAggregate(&count_score, src[j].weight, REDIS_AGGR_COUNT);
+        }
+
         /* Counting with a single distinct input: no need to iterate. */
         int single_input = cardinality_only;
         for (j = 1; j < setnum && single_input; j++)
@@ -3471,7 +3480,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
             const unsigned char *ptrs[ZINTER_BATCH];
             size_t lens[ZINTER_BATCH];
             double scores[ZINTER_BATCH] = {0}, values[ZINTER_BATCH] = {0};
-            src[0].noscore = cardinality_only;
+            src[0].noscore = noscore;
             zuiInitIterator(&src[0]);
             memset(batch, 0, sizeof(batch));
             int done = 0;
@@ -3484,7 +3493,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     hashes[n] = zuiMemberHash(&batch[n]);
                     ptrs[n] = batch[n].estr;
                     lens[n] = batch[n].elen;
-                    if (!cardinality_only) {
+                    if (!noscore) {
                         scores[n] = zuiWeightedScore(batch[n].score,
                                                      src[0].weight, aggregate);
                         if (isnan(scores[n])) scores[n] = 0;
@@ -3497,17 +3506,17 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     if (alive & (alive - 1)) {
                         alive = zbtreeScoresRawWithHash(src[j].subject->ptr,
                                     hashes, ptrs, lens, n, alive,
-                                    cardinality_only ? NULL : values);
+                                    noscore ? NULL : values);
                     } else {
                         /* A single member is left and has no other lookup
                          * to overlap with: use the normal lookup. */
                         unsigned int k = __builtin_ctz(alive);
                         if (!zbtreeScoreRawWithHash(src[j].subject->ptr,
                                 hashes[k], ptrs[k], lens[k],
-                                cardinality_only ? NULL : &values[k]))
+                                noscore ? NULL : &values[k]))
                             alive = 0;
                     }
-                    if (cardinality_only) continue;
+                    if (noscore) continue;
                     for (unsigned int k = 0; k < n; k++) {
                         if (!(alive & (1U << k))) continue;
                         double value = zuiWeightedScore(values[k],
@@ -3522,7 +3531,8 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     for (unsigned int k = 0; k < n; k++) {
                         if (!(alive & (1U << k))) continue;
                         zsetArrayAppend(&res, zuiNewSdsFromValue(&batch[k]),
-                                        scores[k], &maxelelen, &totelelen);
+                                        noscore ? count_score : scores[k],
+                                        &maxelelen, &totelelen);
                     }
                 }
             }
@@ -3533,30 +3543,34 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
             /* Skip everything if the smallest input is empty. Precondition:
              * as src[0] is non-empty and the inputs are ordered by size, all
              * src[i > 0] are non-empty too. */
-            src[0].noscore = cardinality_only;
+            src[0].noscore = noscore;
             /* Cache the hash when there may be multiple B+ tree probes. */
             int reuse_hash = setnum > 2;
             zuiInitIterator(&src[0]);
             memset(&zval, 0, sizeof(zval));
             while (zuiNext(&src[0], &zval)) {
-                double score, value;
+                double score = count_score, value;
 
-                score = zuiWeightedScore(zval.score, src[0].weight, aggregate);
-                if (isnan(score)) score = 0;
+                if (!noscore) {
+                    score = zuiWeightedScore(zval.score, src[0].weight, aggregate);
+                    if (isnan(score)) score = 0;
+                }
 
                 for (j = 1; j < setnum; j++) {
                     /* It is not safe to access the zset we are
                      * iterating, so explicitly check for equal object. */
                     if (src[j].subject == src[0].subject) {
-                        value = zuiWeightedScore(zval.score, src[j].weight, aggregate);
-                        zunionInterAggregate(&score,value,aggregate);
+                        if (!noscore) {
+                            value = zuiWeightedScore(zval.score, src[j].weight, aggregate);
+                            zunionInterAggregate(&score,value,aggregate);
+                        }
                         continue;
                     }
-                    /* ZINTERCARD needs membership only. */
-                    double *target = cardinality_only ? NULL : &value;
+                    /* ZINTERCARD and AGGREGATE COUNT need membership only. */
+                    double *target = noscore ? NULL : &value;
                     int found = zuiFind(&src[j], &zval, target, reuse_hash);
                     if (!found) break;
-                    if (!cardinality_only) {
+                    if (!noscore) {
                         value = zuiWeightedScore(value, src[j].weight, aggregate);
                         zunionInterAggregate(&score,value,aggregate);
                     }
@@ -3579,6 +3593,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     } else if (op == SET_OP_UNION) {
         dictEntry *de;
         double score;
+        int noscore = (aggregate == REDIS_AGGR_COUNT);
 
         memset(&zval, 0, sizeof(zval));
         res.dict = dictCreate(&sdsReplyDictType);
@@ -3598,11 +3613,19 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         for (i = 0; i < setnum; i++) {
             if (zuiLength(&src[i]) == 0) continue;
 
+            src[i].noscore = noscore;
+            double weight = src[i].weight;
+            if (noscore && isnan(weight)) weight = 0;
+
             zuiInitIterator(&src[i]);
             while (zuiNext(&src[i],&zval)) {
                 /* Initialize value */
-                score = zuiWeightedScore(zval.score, src[i].weight, aggregate);
-                if (isnan(score)) score = 0;
+                if (noscore) {
+                    score = weight;
+                } else {
+                    score = zuiWeightedScore(zval.score, weight, aggregate);
+                    if (isnan(score)) score = 0;
+                }
 
                 /* Search for this element in the dict. */
                 sds elesds = zuiSdsFromValue(&zval);
@@ -4091,11 +4114,12 @@ void genericZrangebyrankCommand(zrange_result_handler *handler,
         zbtreeIterator iter;
         const unsigned char *ele;
         size_t len;
-        double score;
+        double score = 0;
         unsigned long rank = reverse ? llen - start - 1 : start;
         serverAssert(zbtreeIteratorSeekRank(zobj->ptr, rank, &iter));
         while (rangelen--) {
-            serverAssert(zbtreeIteratorNext(&iter, reverse, &ele, &len, &score));
+            serverAssert(zbtreeIteratorNext(&iter, reverse, &ele, &len,
+                                            withscores ? &score : NULL));
             handler->emitResultFromCBuffer(handler, ele, len, score);
         }
     } else {
@@ -4488,16 +4512,16 @@ void genericZrangebylexCommand(zrange_result_handler *handler,
         }
 
         while (eptr && limit--) {
-            double score = 0;
-            if (withscores) /* don't bother to extract the score if it's gonna be ignored. */
-                score = zzlGetScore(sptr);
-
             /* Abort when the node is no longer in range. */
             if (reverse) {
                 if (!zzlLexValueGteMin(eptr,range)) break;
             } else {
                 if (!zzlLexValueLteMax(eptr,range)) break;
             }
+
+            double score = 0;
+            if (withscores) /* don't bother to extract the score if it's gonna be ignored. */
+                score = zzlGetScore(sptr);
 
             vstr = lpGetValue(eptr,&vlen,&vlong);
             rangelen++;
@@ -4549,7 +4573,7 @@ void genericZrangebylexCommand(zrange_result_handler *handler,
         zbtreeIterator iter;
         const unsigned char *ele;
         size_t len;
-        double score;
+        double score = 0;
         unsigned long rank;
         int found = reverse ?
             zbtreeIteratorSeekLex(zobj->ptr, range->max, range->maxex, 1, &iter, &rank) :
@@ -4566,7 +4590,10 @@ void genericZrangebylexCommand(zrange_result_handler *handler,
             }
         }
 
-        while (found && limit && zbtreeIteratorNext(&iter, reverse, &ele, &len, &score)) {
+        while (found && limit &&
+               zbtreeIteratorNext(&iter, reverse, &ele, &len,
+                                  withscores ? &score : NULL))
+        {
             /* The seek already placed the iterator inside the near bound, so
              * only the bound we are moving towards has to be rechecked. */
             if (reverse ? !zsetLexValueGteMin(ele, len, range) :
@@ -5325,15 +5352,6 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
         goto out;
     }
 
-    /* Zero the fields this caller does not set, such as 'noscore'. */
-    zsetopsrc src = {0};
-    zsetopval zval;
-    src.subject = zsetobj;
-    src.type = zsetobj->type;
-    src.encoding = zsetobj->encoding;
-    zuiInitIterator(&src);
-    memset(&zval, 0, sizeof(zval));
-
     /* Initiate reply count, RESP3 responds with nested array, RESP2 with flat one. */
     long reply_size = count < size ? count : size;
     if (withscores && c->resp == 2)
@@ -5345,6 +5363,14 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
     * The number of requested elements is greater than the number of
     * elements inside the zset: simply return the whole zset. */
     if (count >= size) {
+        zsetopsrc src = {0};
+        zsetopval zval;
+        src.subject = zsetobj;
+        src.type = zsetobj->type;
+        src.encoding = zsetobj->encoding;
+        src.noscore = !withscores;
+        zuiInitIterator(&src);
+        memset(&zval, 0, sizeof(zval));
         while (zuiNext(&src, &zval)) {
             if (withscores && c->resp > 2)
                 addReplyArrayLen(c,2);
@@ -5374,7 +5400,6 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
         zrandmemberReplyWithListpack(c, count, keys, vals);
         zfree(keys);
         zfree(vals);
-        zuiClearIterator(&src);
         goto out;
     }
 
@@ -5399,8 +5424,8 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
         size_t len;
         double score;
         int aborted = 0;
-        /* A separate iterator, not src's: zuiNext() decodes every member,
-         * and this walk skips the ones it does not select. */
+        /* Walk the B+ tree directly instead of zuiNext(), skipping
+         * unselected members without decoding them. */
         int started = zbtreeIteratorStart(zsetobj->ptr, 1, &iter);
         serverAssert(started);
         while (needed) {
@@ -5464,7 +5489,6 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
         /* Release memory */
         dictRelease(d);
     }
-    zuiClearIterator(&src);
 out:
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), zsetobj, oldsize, kvobjAllocSize(zsetobj));
