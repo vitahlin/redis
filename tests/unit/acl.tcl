@@ -247,6 +247,38 @@ start_server {tags {"acl external:skip"}} {
         set e
     } {*NOPERM*channel*}
 
+    test {PSUBSCRIBE with an embedded null byte is rejected by channel ACL} {
+        r ACL setuser nuluser on >nulpass resetchannels &foo +@pubsub
+        set rd [redis_deferring_client]
+        $rd AUTH nuluser nulpass
+        $rd read
+
+        # The exact channel "foo" is allowed.
+        $rd SUBSCRIBE foo
+        assert_match {subscribe foo 1} [$rd read]
+        $rd UNSUBSCRIBE
+        $rd read
+
+        # Binary channel names extending "foo" with a NUL byte must be
+        # rejected on the plain-channel path.
+        $rd SUBSCRIBE "foo\x00bar"
+        catch {$rd read} e
+        assert_match {*NOPERM*channel*} $e
+
+        # A NUL-free glob pattern not covered by "&foo" must be rejected.
+        $rd PSUBSCRIBE foo*
+        catch {$rd read} e
+        assert_match {*NOPERM*channel*} $e
+
+        # Regression: a pattern whose NUL-terminated prefix equals "foo" must
+        # also be rejected; strcmp() must not treat "foo\x00*" as "foo".
+        $rd PSUBSCRIBE "foo\x00*"
+        catch {$rd read} e
+        $rd close
+        r ACL deluser nuluser
+        set e
+    } {*NOPERM*channel*}
+
     test {Subscribers are killed when revoked of channel permission} {
         # This test covers the case that the SETUSER is requested over the subscriber
         set rd [redis_deferring_client]
